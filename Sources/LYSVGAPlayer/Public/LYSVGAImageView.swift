@@ -47,11 +47,12 @@ private extension LYSVGAImageView {
 
         let loader = assetLoader
         let policy = cachePolicy
+        let priority = loadPriority
         let shouldAutoplay = autoPlay
         imageLoadTask = Task { [weak self] in
             let video: LYSVGAVideo
             do {
-                video = try await loader.load(source, cachePolicy: policy)
+                video = try await loader.load(source, cachePolicy: policy, priority: priority)
                 try Task.checkCancellation()
             } catch {
                 guard let self, self.imageLoadRevision == revision, Task.isCancelled == false else { return }
@@ -61,7 +62,7 @@ private extension LYSVGAImageView {
 
             guard let self, self.imageLoadRevision == revision, Task.isCancelled == false else { return }
             do {
-                try await self.setVideo(video, autoplay: shouldAutoplay)
+                try await self.setVideo(video, autoplay: shouldAutoplay, priority: priority)
             } catch {
                 // LYSVGAPlayerView already reports current installation failures through its delegate.
             }

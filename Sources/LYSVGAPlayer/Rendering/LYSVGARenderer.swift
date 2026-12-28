@@ -33,18 +33,20 @@ final class LYSVGARenderer {
     @discardableResult
     func prepare(
         video: LYSVGAVideo,
-        faultTolerance: LYSVGAFaultTolerance = .strict
+        faultTolerance: LYSVGAFaultTolerance = .strict,
+        priority: LYSVGALoadPriority = .normal
     ) async throws -> [LYSVGAWarning] {
         cancelImagePreheat()
-        return try await LYSVGAResourceScheduler.shared.withPermit(.preparation) {
-            try await self.prepareLayers(video: video, faultTolerance: faultTolerance)
+        return try await LYSVGAResourceScheduler.shared.withPermit(.preparation, priority: { priority }) {
+            try await self.prepareLayers(video: video, faultTolerance: faultTolerance, priority: priority)
         }
     }
 
     /// 首阶段包含图层构建。后续像素预热仅使用图片预算。
     private func prepareLayers(
         video: LYSVGAVideo,
-        faultTolerance: LYSVGAFaultTolerance
+        faultTolerance: LYSVGAFaultTolerance,
+        priority: LYSVGALoadPriority
     ) async throws -> [LYSVGAWarning] {
         try Task.checkCancellation()
         // Vector/clip geometry compiles off the main thread in parallel with image preparation,
@@ -52,7 +54,8 @@ final class LYSVGARenderer {
         async let plan = LYSVGARenderPlan.shared(for: video)
         let preparation = try await LYSVGAImagePreparer.prepareReportingFailures(
             video,
-            faultTolerance: faultTolerance
+            faultTolerance: faultTolerance,
+            priority: priority
         )
         let renderPlan = await plan
         try Task.checkCancellation()

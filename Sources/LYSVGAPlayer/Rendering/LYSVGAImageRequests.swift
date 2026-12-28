@@ -29,6 +29,8 @@ final class LYSVGAImageRequests: @unchecked Sendable {
         let id: UUID
         /// 仅当最后一位等待者退出时取消。
         let task: Task<Void, Never>
+        /// 首帧由所有有效等待者共同决定优先级，后台预热不参与业务优先级调度。
+        let priority: LYSVGARequestPriority?
         /// 每个调用方独立恢复，取消不会影响其他调用方。
         var waiters: [UUID: Waiter]
         /// 清理缓存前启动的工作仍可交付，但不能重新填充缓存。
@@ -61,11 +63,20 @@ final class LYSVGAImageRequests: @unchecked Sendable {
 
     // MARK: - 在途合并
 
+    /// 热路径无需创建子任务。NSCache 支持并发查询，未命中时在登记前再次检查。
+    func cachedImage(for data: Data, phase: LYSVGAImagePhase) -> LYSVGAPreparedImage? {
+        guard let image = storage.object(forKey: data as NSData)?.image,
+              phase == .deferred || image.isPixelDecoded else { return nil }
+        LYSVGAResourceMetrics.record(.imageHit)
+        return image
+    }
+
     /// 命中缓存、加入现有请求或启动新任务。取消只移除本次调用的等待者。
     func image(
         for data: Data,
         phase: LYSVGAImagePhase,
-        decode: @escaping @Sendable () async throws -> LYSVGAPreparedImage?
+        priority: LYSVGALoadPriority,
+        decode: @escaping @Sendable (LYSVGARequestPriority?) async throws -> LYSVGAPreparedImage?
     ) async throws -> LYSVGAPreparedImage? {
         let key = Key(data: data, phase: phase)
         let id = UUID()
@@ -74,26 +85,26 @@ final class LYSVGAImageRequests: @unchecked Sendable {
                 let immediate: Result<LYSVGAPreparedImage?, Error>? = lock.withLock {
                     // 取消处理可能先于登记执行，必须在同一个临界区再次检查。
                     guard !Task.isCancelled else { return .failure(CancellationError()) }
-                    if let cached = storage.object(forKey: data as NSData)?.image,
-                       phase == .deferred || cached.isPixelDecoded {
-                        LYSVGAResourceMetrics.record(.imageHit)
+                    if let cached = cachedImage(for: data, phase: phase) {
                         return .success(cached)
                     }
                     if requests[key] != nil {
                         requests[key]?.waiters[id] = continuation
+                        requests[key]?.priority?.add(priority, id: id)
                         LYSVGAResourceMetrics.record(.imageJoin)
                         return nil
                     }
+                    let shared = phase == .deferred ? LYSVGARequestPriority(priority, id: id) : nil
                     let task = Task {
                         do {
                             try Task.checkCancellation()
-                            let image = try await decode()
+                            let image = try await decode(shared)
                             complete(key, id: id, result: .success(image))
                         } catch {
                             complete(key, id: id, result: .failure(error))
                         }
                     }
-                    requests[key] = Request(id: id, task: task, waiters: [id: continuation])
+                    requests[key] = Request(id: id, task: task, priority: shared, waiters: [id: continuation])
                     return nil
                 }
                 if let immediate { continuation.resume(with: immediate) }
@@ -108,8 +119,9 @@ final class LYSVGAImageRequests: @unchecked Sendable {
     /// 先移除失去全部等待者的请求，允许相同数据立即发起新一轮解码。
     private func cancel(_ key: Key, waiterID: UUID) {
         var task: Task<Void, Never>?
-        let waiter = lock.withLock {
-            let waiter = requests[key]?.waiters.removeValue(forKey: waiterID)
+        let waiter = lock.withLock { () -> Waiter? in
+            guard let waiter = requests[key]?.waiters.removeValue(forKey: waiterID) else { return nil }
+            requests[key]?.priority?.remove(id: waiterID)
             if requests[key]?.waiters.isEmpty == true {
                 task = requests.removeValue(forKey: key)?.task
             }

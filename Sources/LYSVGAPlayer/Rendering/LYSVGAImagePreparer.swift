@@ -62,13 +62,14 @@ enum LYSVGAImagePreparer {
         ).images
     }
 
-    /// 准备首帧并在宽容模式下返回无法解码的资源名。
+    /// 按调用方优先级准备首帧，并在宽容模式下返回无法解码的资源名。
     @concurrent
     static func prepareReportingFailures(
         _ video: LYSVGAVideo,
-        faultTolerance: LYSVGAFaultTolerance
+        faultTolerance: LYSVGAFaultTolerance,
+        priority: LYSVGALoadPriority = .normal
     ) async throws -> LYSVGAImagePreparation {
-        try await prepareImmediately(video, faultTolerance: faultTolerance, phase: .deferred)
+        try await prepareImmediately(video, faultTolerance: faultTolerance, phase: .deferred, priority: priority)
     }
 
     /// 复用已解码像素的缓存，跳过首帧准备时已确认损坏的资源。
@@ -110,6 +111,7 @@ enum LYSVGAImagePreparer {
         checkpoint: (@Sendable () async -> Void)? = nil,
         faultTolerance: LYSVGAFaultTolerance,
         phase: LYSVGAImagePhase,
+        priority: LYSVGALoadPriority = .normal,
         excluding failedKeys: Set<String> = []
     ) async throws -> LYSVGAImagePreparation {
         try Task.checkCancellation()
@@ -122,6 +124,20 @@ enum LYSVGAImagePreparer {
             of: ([String], LYSVGAPreparedImage?).self
         ) { group in
             var pending = inputs.makeIterator()
+            var result: [String: LYSVGAPreparedImage] = [:]
+            var failures: [String] = []
+            result.reserveCapacity(video.images.count)
+            func enqueueNext() throws {
+                while let source = pending.next() {
+                    try Task.checkCancellation()
+                    if checkpoint == nil, let image = requests.cachedImage(for: source.data, phase: phase) {
+                        for key in source.keys { result[key] = image }
+                        continue
+                    }
+                    enqueue(source)
+                    break
+                }
+            }
             func enqueue(_ source: Source) {
                 group.addTask {
                     try Task.checkCancellation()
@@ -131,8 +147,8 @@ enum LYSVGAImagePreparer {
                         try Task.checkCancellation()
                         image = try await decode(source.data, phase: phase)
                     } else {
-                        image = try await requests.image(for: source.data, phase: phase) {
-                            try await decode(source.data, phase: phase)
+                        image = try await requests.image(for: source.data, phase: phase, priority: priority) { shared in
+                            try await decode(source.data, phase: phase, priority: shared)
                         }
                     }
                     try Task.checkCancellation()
@@ -144,11 +160,8 @@ enum LYSVGAImagePreparer {
             }
 
             for _ in 0 ..< min(limit, inputs.count) {
-                if let source = pending.next() { enqueue(source) }
+                try enqueueNext()
             }
-            var result: [String: LYSVGAPreparedImage] = [:]
-            var failures: [String] = []
-            result.reserveCapacity(video.images.count)
             while let (keys, image) = try await group.next() {
                 try Task.checkCancellation()
                 if let image {
@@ -156,7 +169,7 @@ enum LYSVGAImagePreparer {
                 } else {
                     failures.append(contentsOf: keys)
                 }
-                if let source = pending.next() { enqueue(source) }
+                try enqueueNext()
             }
             try Task.checkCancellation()
             return LYSVGAImagePreparation(images: result, failedKeys: failures.sorted())
@@ -165,10 +178,17 @@ enum LYSVGAImagePreparer {
 
     // MARK: - 解码与缓存
 
-    /// 仅底层工作占用额度；共享请求的等待者不重复申请。
-    private static func decode(_ data: Data, phase: LYSVGAImagePhase) async throws -> LYSVGAPreparedImage? {
+    /// 仅底层工作占用额度，调度器选取首帧请求时再读取有效等待者的最高优先级。
+    private static func decode(
+        _ data: Data,
+        phase: LYSVGAImagePhase,
+        priority: LYSVGARequestPriority? = nil
+    ) async throws -> LYSVGAPreparedImage? {
         let eager = phase == .eager
-        return try await LYSVGAResourceScheduler.shared.withPermit(eager ? .preheat : .image) {
+        return try await LYSVGAResourceScheduler.shared.withPermit(
+            eager ? .preheat : .image,
+            priority: { priority?.current ?? .normal }
+        ) {
             try Task.checkCancellation()
             LYSVGAResourceMetrics.record(eager ? .eagerDecode : .deferredDecode)
             guard let source = CGImageSourceCreateWithData(

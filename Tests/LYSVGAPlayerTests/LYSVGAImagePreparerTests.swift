@@ -136,6 +136,47 @@ final class LYSVGAImagePreparerTests: XCTestCase {
 
     // MARK: - 共享解码与取消
 
+    /// 同一图片仅排队一次，新等待者可提升优先级，逐个取消后恢复到仍在等待的最高级别。
+    func testQueuedFirstFrameTracksHighestRemainingWaiterPriority() async throws {
+        let data = validPNG
+        let first = try makeVideo(images: ["first.png": data])
+        let second = try makeVideo(images: ["second.png": data])
+        let third = try makeVideo(images: ["third.png": data])
+        let scheduler = LYSVGAResourceScheduler.shared
+        LYSVGAResourceMetrics.reset()
+        defer { LYSVGAResourceMetrics.setLogging(false) }
+
+        let held = try await holdImagePermits()
+        let low = Task {
+            try await LYSVGAImagePreparer.prepareReportingFailures(first, faultTolerance: .strict, priority: .low)
+        }
+        await waitUntil { await scheduler.waitingPriorities(.image) == [.low] }
+        let normal = Task {
+            try await LYSVGAImagePreparer.prepareReportingFailures(second, faultTolerance: .strict)
+        }
+        await waitUntil { await scheduler.waitingPriorities(.image) == [.normal] }
+        let high = Task {
+            try await LYSVGAImagePreparer.prepareReportingFailures(third, faultTolerance: .strict, priority: .high)
+        }
+        await waitUntil { await scheduler.waitingPriorities(.image) == [.high] }
+
+        high.cancel()
+        await waitUntil { await scheduler.waitingPriorities(.image) == [.normal] }
+        normal.cancel()
+        await waitUntil { await scheduler.waitingPriorities(.image) == [.low] }
+        await releaseImagePermits(held)
+
+        let highResult = await high.result
+        let normalResult = await normal.result
+        XCTAssertThrowsError(try highResult.get()) { XCTAssertTrue($0 is CancellationError) }
+        XCTAssertThrowsError(try normalResult.get()) { XCTAssertTrue($0 is CancellationError) }
+        let prepared = try await low.value
+        XCTAssertNotNil(prepared.images["first"])
+        let metrics = LYSVGAResourceMetrics.snapshot()
+        XCTAssertEqual(metrics["imageJoin"], 2)
+        XCTAssertEqual(metrics["deferredDecode"], 1)
+    }
+
     /// 首位等待者退出后，第二位仍取得同一次预热的结果，后续预热直接命中缓存。
     func testCancellingFirstPreheatWaiterPreservesSharedWorkAndEagerCache() async throws {
         let data = validPNG
@@ -200,7 +241,7 @@ final class LYSVGAImagePreparerTests: XCTestCase {
         XCTAssertEqual(LYSVGAResourceMetrics.snapshot()["deferredDecode"], 1)
     }
 
-    /// 首帧和预热分别排队，取消最后一位预热等待者只撤销对应的工作。
+    /// 首帧提权不影响预热，取消最后一位预热等待者只撤销对应的工作。
     func testLastWaiterCancelsOnlyItsStageAndAllowsRetry() async throws {
         let video = try makeVideo(images: ["pixel.png": validPNG])
         LYSVGAResourceMetrics.reset()
@@ -209,15 +250,19 @@ final class LYSVGAImagePreparerTests: XCTestCase {
         let held = try await holdImagePermits()
         let preheat = Task { try await LYSVGAImagePreparer.prepareEagerly(video) }
         await waitUntil { await LYSVGAResourceScheduler.shared.waitingCount(.preheat) == 1 }
-        let first = Task { try await LYSVGAImagePreparer.prepare(video) }
-        await waitUntil { await LYSVGAResourceScheduler.shared.waitingCount(.image) == 1 }
+        let first = Task {
+            try await LYSVGAImagePreparer.prepareReportingFailures(video, faultTolerance: .strict, priority: .high)
+        }
+        await waitUntil { await LYSVGAResourceScheduler.shared.waitingPriorities(.image) == [.high] }
+        let background = await LYSVGAResourceScheduler.shared.waitingPriorities(.preheat)
+        XCTAssertEqual(background, [.normal])
         preheat.cancel()
         await waitUntil { await LYSVGAResourceScheduler.shared.waitingCount(.preheat) == 0 }
         await releaseImagePermits(held)
 
         let cancelled = await preheat.result
         XCTAssertThrowsError(try cancelled.get()) { XCTAssertTrue($0 is CancellationError) }
-        let firstImages = try await first.value
+        let firstImages = try await first.value.images
         XCTAssertEqual(firstImages["pixel"]?.isPixelDecoded, false)
         XCTAssertNil(LYSVGAResourceMetrics.snapshot()["eagerDecode"])
         let retry = try await LYSVGAImagePreparer.prepareEagerly(video)

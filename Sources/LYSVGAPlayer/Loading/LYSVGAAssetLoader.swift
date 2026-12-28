@@ -10,6 +10,8 @@ public actor LYSVGAAssetLoader {
     private struct SharedRequest {
         let id: UUID
         let task: Task<LYSVGAVideo, Error>
+        /// 等待中的解析按所有有效等待者的最高优先级排序。
+        let priority: LYSVGARequestPriority
         var waiters: [UUID: CheckedContinuation<LYSVGAVideo, Error>]
     }
 
@@ -52,6 +54,15 @@ public actor LYSVGAAssetLoader {
         _ source: LYSVGASource,
         cachePolicy: LYSVGACachePolicy = .automatic
     ) async throws -> LYSVGAVideo {
+        try await load(source, cachePolicy: cachePolicy, priority: .normal)
+    }
+
+    /// 为本次解析指定优先级，同一个缓存键和缓存策略仍合并为一次工作。
+    public func load(
+        _ source: LYSVGASource,
+        cachePolicy: LYSVGACachePolicy = .automatic,
+        priority: LYSVGALoadPriority
+    ) async throws -> LYSVGAVideo {
         do {
             try Task.checkCancellation()
             let key = try LYSVGACacheKey.make(for: source)
@@ -65,7 +76,7 @@ public actor LYSVGAAssetLoader {
                 break
             }
 
-            let video = try await sharedLoad(source, key: key, cachePolicy: cachePolicy)
+            let video = try await sharedLoad(source, key: key, cachePolicy: cachePolicy, priority: priority)
             try Task.checkCancellation()
             return video
         } catch is CancellationError {
@@ -94,7 +105,8 @@ public actor LYSVGAAssetLoader {
     private func sharedLoad(
         _ source: LYSVGASource,
         key: String,
-        cachePolicy: LYSVGACachePolicy
+        cachePolicy: LYSVGACachePolicy,
+        priority: LYSVGALoadPriority
     ) async throws -> LYSVGAVideo {
         let requestKey = "\(key)#\(Self.tag(for: cachePolicy))"
         let waiterID = UUID()
@@ -106,6 +118,7 @@ public actor LYSVGAAssetLoader {
                     key: key,
                     requestKey: requestKey,
                     cachePolicy: cachePolicy,
+                    priority: priority,
                     waiterID: waiterID,
                     continuation: continuation
                 )
@@ -120,10 +133,12 @@ public actor LYSVGAAssetLoader {
         key: String,
         requestKey: String,
         cachePolicy: LYSVGACachePolicy,
+        priority: LYSVGALoadPriority,
         waiterID: UUID,
         continuation: CheckedContinuation<LYSVGAVideo, Error>
     ) {
         if var shared = requests[requestKey] {
+            shared.priority.add(priority, id: waiterID)
             shared.waiters[waiterID] = continuation
             requests[requestKey] = shared
             return
@@ -134,6 +149,7 @@ public actor LYSVGAAssetLoader {
         let decoder = decoder
         let cache = cache
         let requestID = UUID()
+        let effectivePriority = LYSVGARequestPriority(priority, id: waiterID)
         let task = Task.detached {
             try await Self.runPipeline(
                 source: source,
@@ -142,12 +158,14 @@ public actor LYSVGAAssetLoader {
                 session: session,
                 reader: reader,
                 decoder: decoder,
-                cache: cache
+                cache: cache,
+                priority: effectivePriority
             )
         }
         requests[requestKey] = SharedRequest(
             id: requestID,
             task: task,
+            priority: effectivePriority,
             waiters: [waiterID: continuation]
         )
         Task {
@@ -174,6 +192,7 @@ public actor LYSVGAAssetLoader {
     private func cancelWaiter(requestKey: String, waiterID: UUID) {
         guard var shared = requests[requestKey] else { return }
         guard let continuation = shared.waiters.removeValue(forKey: waiterID) else { return }
+        shared.priority.remove(id: waiterID)
         continuation.resume(throwing: LYSVGAError.cancelled)
         if shared.waiters.isEmpty {
             shared.task.cancel()
@@ -190,7 +209,8 @@ public actor LYSVGAAssetLoader {
         session: URLSession,
         reader: LYSVGAAssetReader,
         decoder: LYSVGAAssetDecoder,
-        cache: LYSVGACache
+        cache: LYSVGACache,
+        priority: LYSVGARequestPriority
     ) async throws -> LYSVGAVideo {
         // Local data and files are already on device; copying them into the disk cache only
         // costs I/O and space, so they are cached in memory only.
@@ -205,7 +225,7 @@ public actor LYSVGAAssetLoader {
         if cachePolicy == .automatic, usesDiskCache, let data = try? await cache.data(forKey: key) {
             do {
                 try Task.checkCancellation()
-                let video = try await decode(data, using: decoder)
+                let video = try await decode(data, using: decoder, priority: priority)
                 try Task.checkCancellation()
                 await cache.store(video: video, forKey: key, generation: generation)
                 return video
@@ -219,7 +239,7 @@ public actor LYSVGAAssetLoader {
 
         let data = try await reader(source, session)
         try Task.checkCancellation()
-        let video = try await decode(data, using: decoder)
+        let video = try await decode(data, using: decoder, priority: priority)
         try Task.checkCancellation()
 
         switch cachePolicy {
@@ -246,9 +266,10 @@ public actor LYSVGAAssetLoader {
     /// 命中原始磁盘数据和读取源后的解码共用额度，I/O 与缓存写入不占名额。
     private static func decode(
         _ data: Data,
-        using decoder: LYSVGAAssetDecoder
+        using decoder: LYSVGAAssetDecoder,
+        priority: LYSVGARequestPriority
     ) async throws -> LYSVGAVideo {
-        try await LYSVGAResourceScheduler.shared.withPermit(.decode) {
+        try await LYSVGAResourceScheduler.shared.withPermit(.decode, priority: { priority.current }) {
             LYSVGAResourceMetrics.record(.assetDecode)
             return try decoder(data)
         }

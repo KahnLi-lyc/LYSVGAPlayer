@@ -77,6 +77,14 @@ public final class LYSVGAPlayerController: NSObject, ObservableObject {
         playerView.delegate = self
     }
 
+    // MARK: - 资源加载
+
+    /// 透传后续加载和首帧准备的默认优先级。
+    public var loadPriority: LYSVGALoadPriority {
+        get { playerView.loadPriority }
+        set { playerView.loadPriority = newValue }
+    }
+
     public func setVideo(_ video: LYSVGAVideo) async throws {
         try await playerView.setVideo(video)
     }

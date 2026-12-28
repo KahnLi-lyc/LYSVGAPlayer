@@ -336,16 +336,27 @@ public class LYSVGAPlayerView: UIView {
         }
     }
 
-    public func setVideo(_ video: LYSVGAVideo) async throws {
-        try await setVideo(video, autoplay: false)
+    // MARK: - 资源加载优先级
+
+    /// 下一次加载或安装的默认优先级。修改不影响已提交的请求。
+    public var loadPriority: LYSVGALoadPriority = .normal
+
+    /// 单次指定首帧准备优先级，不修改播放器默认值。
+    public func setVideo(_ video: LYSVGAVideo, priority: LYSVGALoadPriority) async throws {
+        try await setVideo(video, autoplay: false, priority: priority)
     }
 
-    func setVideo(_ video: LYSVGAVideo, autoplay: Bool) async throws {
+    public func setVideo(_ video: LYSVGAVideo) async throws {
+        try await setVideo(video, autoplay: false, priority: loadPriority)
+    }
+
+    func setVideo(_ video: LYSVGAVideo, autoplay: Bool, priority: LYSVGALoadPriority) async throws {
         let request = beginLoadingRequest()
         try await prepareAndInstall(
             video,
             generation: request.generation,
             revision: request.revision,
+            priority: priority,
             autoplay: autoplay
         )
     }
@@ -384,12 +395,23 @@ public class LYSVGAPlayerView: UIView {
         cachePolicy: LYSVGACachePolicy = .automatic,
         autoplay: Bool = false
     ) async throws {
+        try await load(source, using: loader, cachePolicy: cachePolicy, autoplay: autoplay, priority: loadPriority)
+    }
+
+    /// 同一次调用的解析、渲染准备和首帧图片始终使用同一个优先级。
+    public func load(
+        _ source: LYSVGASource,
+        using loader: LYSVGAAssetLoader,
+        cachePolicy: LYSVGACachePolicy = .automatic,
+        autoplay: Bool = false,
+        priority: LYSVGALoadPriority
+    ) async throws {
         let request = beginLoadingRequest()
         let video: LYSVGAVideo
         do {
             try ensureCurrent(generation: request.generation, revision: request.revision)
             video = try await runLoadingStage(revision: request.revision) {
-                try await loader.load(source, cachePolicy: cachePolicy)
+                try await loader.load(source, cachePolicy: cachePolicy, priority: priority)
             }
             try ensureCurrent(generation: request.generation, revision: request.revision)
         } catch {
@@ -403,6 +425,7 @@ public class LYSVGAPlayerView: UIView {
             video,
             generation: request.generation,
             revision: request.revision,
+            priority: priority,
             autoplay: autoplay
         )
     }
@@ -643,6 +666,7 @@ private extension LYSVGAPlayerView {
         _ video: LYSVGAVideo,
         generation requestGeneration: UInt,
         revision requestRevision: UInt,
+        priority: LYSVGALoadPriority,
         autoplay: Bool
     ) async throws {
         let candidate = candidateFactory()
@@ -656,7 +680,7 @@ private extension LYSVGAPlayerView {
             }
             try ensureCurrent(generation: requestGeneration, revision: requestRevision)
             let renderWarnings = try await runLoadingStage(revision: requestRevision) {
-                try await candidate.renderer.prepare(video: video, faultTolerance: faultTolerance)
+                try await candidate.renderer.prepare(video: video, faultTolerance: faultTolerance, priority: priority)
             }
             try ensureCurrent(generation: requestGeneration, revision: requestRevision)
 

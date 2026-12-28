@@ -80,6 +80,25 @@ func configureAnimations() async {
 - 系统内存警告会取消后台预热并清理两类共享内存缓存。活动播放器继续持有自己的图层和图片。磁盘文件不受影响。
 - `isLoggingEnabled` 可开启 `[LYSVGA][SUMMARY]` 汇总日志。跨格式优先级、可见性及播放数量由宿主管理。参见[冷加载基准](Benchmarks/README.md#并发冷加载)。
 
+### 加载优先级
+
+`LYSVGALoadPriority` 提供 `.low`、`.normal` 和 `.high`，默认 `.normal`。原调用方式保持可用。
+
+```swift
+// LYSVGAPlayerView、LYSVGAImageView 和 SwiftUI 控制器均支持设置默认优先级。
+playerView.loadPriority = .normal
+try await playerView.load(.file(url), using: .shared)
+
+// 单次覆盖不会改变播放器默认值。
+try await playerView.load(.file(url), using: .shared, autoplay: true, priority: .high)
+
+// 预解析与后续安装也可以分别指定。
+let video = try await LYSVGAAssetLoader.shared.load(.file(url), priority: .low)
+try await playerView.setVideo(video, priority: .high)
+```
+
+优先级在调用开始时确定，贯穿文件解析、渲染准备和首阶段图片解码。每个阶段只调整排队顺序，同级按该阶段入队先后执行，运行中的工作不会被抢占。共享解析或图片请求跟随仍在等待的最高优先级，取消后即时重算。每等待同一额度发放 8 次，排序临时提高一级，最高为 high。后台预热不继承业务优先级，下载顺序与播放数量仍由宿主管理。
+
 ## UIKit 使用
 
 ```swift

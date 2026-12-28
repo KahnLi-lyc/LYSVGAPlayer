@@ -13,6 +13,10 @@ actor LYSVGAResourceScheduler {
     /// 每次申请单独标识，以便取消排队中的调用。
     private struct Waiter {
         let id: UUID
+        /// 合并请求可在等待期间升降级。
+        let priority: @Sendable () -> LYSVGALoadPriority
+        /// 同类工作获准次数，用于计算等待期间被越过的次数。
+        let turn: UInt
         let continuation: CheckedContinuation<Void, Error>
     }
 
@@ -26,7 +30,13 @@ actor LYSVGAResourceScheduler {
     private(set) var configuration = LYSVGAResourceConfiguration.default
     /// 正在实际执行的各类工作数。
     private var active: [Work: Int] = [:]
-    /// 各类工作独立 FIFO，前台图片优先于排队中的预热。
+    /// 图片准备和预热共享计数，其余阶段独立计数。
+    private var turns: [Work: UInt] = [:]
+    /// 两次预热保底机会之间优先处理的前台图片数。
+    private var imagesSincePreheat: UInt = 0
+    /// 每等待八次发放，临时提高一级，最高到 high。
+    private static let promotionInterval: UInt = 8
+    /// 同级保留登记顺序，出队时才计算优先级。
     private var queues: [Work: [Waiter]] = [:]
     /// 本轮工作实际并行峰值，供测试和可选汇总使用。
     private(set) var peaks: [Work: Int] = [:]
@@ -40,9 +50,10 @@ actor LYSVGAResourceScheduler {
     @concurrent
     nonisolated func withPermit<Value: Sendable>(
         _ work: Work,
+        priority: @escaping @Sendable () -> LYSVGALoadPriority = { .normal },
         operation: @Sendable () async throws -> Value
     ) async throws -> Value {
-        try await acquire(work)
+        try await acquire(work, priority: priority)
         do {
             try Task.checkCancellation()
             let value = try await operation()
@@ -55,7 +66,10 @@ actor LYSVGAResourceScheduler {
     }
 
     /// 额度已满时挂起，取消与唤醒在同一 actor 上串行处理。
-    func acquire(_ work: Work) async throws {
+    func acquire(
+        _ work: Work,
+        priority: @escaping @Sendable () -> LYSVGALoadPriority = { .normal }
+    ) async throws {
         try Task.checkCancellation()
         if canStart(work) {
             start(work)
@@ -64,7 +78,9 @@ actor LYSVGAResourceScheduler {
         let id = UUID()
         try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
-                queues[work, default: []].append(Waiter(id: id, continuation: continuation))
+                let turn = turns[work == .preheat ? .image : work, default: 0]
+                let waiter = Waiter(id: id, priority: priority, turn: turn, continuation: continuation)
+                queues[work, default: []].append(waiter)
             }
         } onCancel: {
             Task { await self.cancel(work, id: id) }
@@ -86,6 +102,11 @@ actor LYSVGAResourceScheduler {
     /// 获取当前等待数量，用于验证排队与取消行为。
     func waitingCount(_ work: Work) -> Int {
         queues[work]?.count ?? 0
+    }
+
+    /// 按原始入队顺序返回业务优先级，便于验证合并和取消。
+    func waitingPriorities(_ work: Work) -> [LYSVGALoadPriority] {
+        queues[work]?.map { $0.priority() } ?? []
     }
 
     // MARK: - 预算
@@ -124,17 +145,52 @@ actor LYSVGAResourceScheduler {
 
     /// 图片峰值包含两种图片工作。
     private func start(_ work: Work) {
+        if work == .image { imagesSincePreheat &+= 1 }
+        if work == .preheat { imagesSincePreheat = 0 }
+        turns[work == .preheat ? .image : work, default: 0] &+= 1
         active[work, default: 0] += 1
         peaks[work] = max(peaks[work, default: 0], active[work, default: 0])
         peaks[.image] = max(peaks[.image, default: 0], imageCount)
     }
 
-    /// 使用明确的顺序，避免预热抢占前台请求。
+    // MARK: - 优先级与公平性
+
+    /// 取当前有效优先级最高的首个请求，老请求最终也会进入最高档。
+    private func resumeNext(_ work: Work) {
+        guard let queue = queues[work], !queue.isEmpty else { return }
+        let turn = turns[work, default: 0]
+        var selected = 0
+        var best = -1
+        if work != .preheat, queue.count > 1 {
+            for (index, waiter) in queue.enumerated() {
+                let age = (turn &- waiter.turn) / Self.promotionInterval
+                let score = waiter.priority().rawValue + Int(min(age, 2))
+                if score > best {
+                    selected = index
+                    best = score
+                    if score >= LYSVGALoadPriority.high.rawValue { break }
+                }
+            }
+        }
+        start(work)
+        queues[work]?.remove(at: selected).continuation.resume()
+    }
+
+    /// 常规情况下首帧优先。持续有前台图片时也为等待过久的预热保留进度。
     private func drain() {
-        for work in [Work.decode, .preparation, .image, .preheat] {
-            while queues[work]?.isEmpty == false, canStart(work) {
-                start(work)
-                queues[work]?.removeFirst().continuation.resume()
+        for work in [Work.decode, .preparation] {
+            while queues[work]?.isEmpty == false, canStart(work) { resumeNext(work) }
+        }
+        while canStart(.image) {
+            let hasImage = queues[.image]?.isEmpty == false
+            let threshold = 2 * Self.promotionInterval
+            if let first = queues[.preheat]?.first, canStart(.preheat),
+               !hasImage || (imagesSincePreheat >= threshold && (turns[.image, default: 0] &- first.turn) >= threshold) {
+                resumeNext(.preheat)
+            } else if hasImage {
+                resumeNext(.image)
+            } else {
+                break
             }
         }
         if configuration.isLoggingEnabled, summaryTask == nil, active.values.allSatisfy({ $0 == 0 }) {
