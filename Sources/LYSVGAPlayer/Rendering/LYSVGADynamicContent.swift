@@ -70,21 +70,26 @@ extension LYSVGAPreparedImage {
     }
 }
 
+// MARK: - 动态图片解码
+
 enum LYSVGADynamicImageDecoder {
+    /// 与首帧准备共享图片额度，动态资源沿用独立的错误语义，不写入视频图片缓存。
     @concurrent
     static func decode(_ data: Data, key: String) async throws -> LYSVGAPreparedImage {
-        try Task.checkCancellation()
-        guard let source = CGImageSourceCreateWithData(
-            data as CFData,
-            [kCGImageSourceShouldCache: true] as CFDictionary
-        ), let image = CGImageSourceCreateImageAtIndex(
-            source,
-            0,
-            LYSVGAImagePreparer.decodeOptions
-        ) else {
-            throw LYSVGAError.dynamicImageDecodingFailure(key: key)
+        try await LYSVGAResourceScheduler.shared.withPermit(.image) {
+            try Task.checkCancellation()
+            guard let source = CGImageSourceCreateWithData(
+                data as CFData,
+                [kCGImageSourceShouldCache: true] as CFDictionary
+            ), let image = CGImageSourceCreateImageAtIndex(
+                source,
+                0,
+                LYSVGAImagePreparer.decodeOptions
+            ) else {
+                throw LYSVGAError.dynamicImageDecodingFailure(key: key)
+            }
+            try Task.checkCancellation()
+            return LYSVGAPreparedImage(cgImage: image)
         }
-        try Task.checkCancellation()
-        return LYSVGAPreparedImage(cgImage: image)
     }
 }

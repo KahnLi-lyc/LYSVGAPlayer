@@ -13,6 +13,8 @@ struct LYSVGADemoApp: App {
         WindowGroup {
             if ProcessInfo.processInfo.environment["LYSVGA_DEVICE_BENCHMARK"] == "1" {
                 DeviceBenchmarkView()
+            } else if ProcessInfo.processInfo.environment["LYSVGA_LIST_BENCHMARK"] == "1" {
+                HeadwearListDemoContainer()
             } else {
                 TabView {
                     SwiftUIDemoView()

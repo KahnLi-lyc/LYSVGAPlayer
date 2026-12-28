@@ -195,13 +195,19 @@ public actor LYSVGAAssetLoader {
         // Local data and files are already on device; copying them into the disk cache only
         // costs I/O and space, so they are cached in memory only.
         let usesDiskCache = source.usesDiskCache
+        let generation = cachePolicy == .noCache ? nil : await cache.memoryGeneration
+        // 首次查询到在途登记之间会让出 actor，其间另一条请求可能已经完成。
+        if cachePolicy == .automatic || cachePolicy == .memoryOnly,
+           let cached = await cache.video(forKey: key) {
+            return cached
+        }
 
         if cachePolicy == .automatic, usesDiskCache, let data = try? await cache.data(forKey: key) {
             do {
                 try Task.checkCancellation()
-                let video = try decoder(data)
+                let video = try await decode(data, using: decoder)
                 try Task.checkCancellation()
-                await cache.store(video: video, forKey: key)
+                await cache.store(video: video, forKey: key, generation: generation)
                 return video
             } catch let error where isCancellation(error) {
                 // Keep the valid disk entry and do not fall back to the reader.
@@ -213,12 +219,12 @@ public actor LYSVGAAssetLoader {
 
         let data = try await reader(source, session)
         try Task.checkCancellation()
-        let video = try decoder(data)
+        let video = try await decode(data, using: decoder)
         try Task.checkCancellation()
 
         switch cachePolicy {
         case .automatic, .reloadIgnoringCache:
-            await cache.store(video: video, forKey: key)
+            await cache.store(video: video, forKey: key, generation: generation)
             if usesDiskCache {
                 do {
                     try await cache.store(data: data, forKey: key)
@@ -228,11 +234,24 @@ public actor LYSVGAAssetLoader {
                 }
             }
         case .memoryOnly:
-            await cache.store(video: video, forKey: key)
+            await cache.store(video: video, forKey: key, generation: generation)
         case .noCache:
             break
         }
         return video
+    }
+
+    // MARK: - 解析调度
+
+    /// 命中原始磁盘数据和读取源后的解码共用额度，I/O 与缓存写入不占名额。
+    private static func decode(
+        _ data: Data,
+        using decoder: LYSVGAAssetDecoder
+    ) async throws -> LYSVGAVideo {
+        try await LYSVGAResourceScheduler.shared.withPermit(.decode) {
+            LYSVGAResourceMetrics.record(.assetDecode)
+            return try decoder(data)
+        }
     }
 
     private static func isCancellation(_ error: Error) -> Bool {

@@ -134,6 +134,168 @@ final class LYSVGAImagePreparerTests: XCTestCase {
         XCTAssertTrue(firstImage === secondImage)
     }
 
+    // MARK: - 共享解码与取消
+
+    /// 首位等待者退出后，第二位仍取得同一次预热的结果，后续预热直接命中缓存。
+    func testCancellingFirstPreheatWaiterPreservesSharedWorkAndEagerCache() async throws {
+        let data = validPNG
+        let first = try makeVideo(images: ["first.png": data])
+        let second = try makeVideo(images: ["second.png": data])
+        LYSVGAResourceMetrics.reset()
+        defer { LYSVGAResourceMetrics.setLogging(false) }
+
+        let held = try await holdImagePermits()
+        let owner = Task { try await LYSVGAImagePreparer.prepareEagerly(first) }
+        await waitUntil { await LYSVGAResourceScheduler.shared.waitingCount(.preheat) == 1 }
+        let other = Task { try await LYSVGAImagePreparer.prepareEagerly(second) }
+        await waitUntil { LYSVGAResourceMetrics.snapshot()["imageJoin"] == 1 }
+
+        let finished = ImagePreparationCheckpointCounter()
+        let observation = Task {
+            let result = await owner.result
+            await finished.increment()
+            return result
+        }
+        owner.cancel()
+        await waitUntil { await finished.count == 1 }
+        let queued = await LYSVGAResourceScheduler.shared.waitingCount(.preheat)
+        await releaseImagePermits(held)
+        let ownerResult = await observation.value
+        XCTAssertThrowsError(try ownerResult.get()) { XCTAssertTrue($0 is CancellationError) }
+        XCTAssertEqual(queued, 1)
+        let shared = try await other.value
+        let reused = try await LYSVGAImagePreparer.prepareEagerly(first)
+        let image = try XCTUnwrap(shared["second"])
+        XCTAssertTrue(image.isPixelDecoded)
+        XCTAssertTrue(image.cgImage === reused["first"]?.cgImage)
+        let metrics = LYSVGAResourceMetrics.snapshot()
+        XCTAssertEqual(metrics["eagerDecode"], 1)
+        XCTAssertEqual(metrics["imageHit"], 1)
+    }
+
+    /// 多个视频共用损坏数据时，只解码一次，每个调用者按各自的资源名和策略报告失败。
+    func testSharedDecodeFailureKeepsEachWaitersKeysAndTolerance() async throws {
+        let invalid = Data("broken-image".utf8)
+        let strict = try makeVideo(images: ["strict.png": invalid])
+        let lenient = try makeVideo(images: ["z.png": invalid, "a.matte.png": invalid])
+        LYSVGAResourceMetrics.reset()
+        defer { LYSVGAResourceMetrics.setLogging(false) }
+
+        let held = try await holdImagePermits()
+        let owner = Task {
+            try await LYSVGAImagePreparer.prepareReportingFailures(lenient, faultTolerance: .lenient)
+        }
+        await waitUntil { await LYSVGAResourceScheduler.shared.waitingCount(.image) == 1 }
+        let joined = Task { try await LYSVGAImagePreparer.prepare(strict) }
+        await waitUntil { LYSVGAResourceMetrics.snapshot()["imageJoin"] == 1 }
+        await releaseImagePermits(held)
+
+        let failures = try await owner.value
+        XCTAssertEqual(failures.failedKeys, ["a", "z"])
+        XCTAssertTrue(failures.images.isEmpty)
+        let strictResult = await joined.result
+        XCTAssertThrowsError(try strictResult.get()) {
+            XCTAssertEqual($0 as? LYSVGAError, .imagePreparationFailure("strict"))
+        }
+        XCTAssertEqual(LYSVGAResourceMetrics.snapshot()["deferredDecode"], 1)
+    }
+
+    /// 首帧和预热分别排队，取消最后一位预热等待者只撤销对应的工作。
+    func testLastWaiterCancelsOnlyItsStageAndAllowsRetry() async throws {
+        let video = try makeVideo(images: ["pixel.png": validPNG])
+        LYSVGAResourceMetrics.reset()
+        defer { LYSVGAResourceMetrics.setLogging(false) }
+
+        let held = try await holdImagePermits()
+        let preheat = Task { try await LYSVGAImagePreparer.prepareEagerly(video) }
+        await waitUntil { await LYSVGAResourceScheduler.shared.waitingCount(.preheat) == 1 }
+        let first = Task { try await LYSVGAImagePreparer.prepare(video) }
+        await waitUntil { await LYSVGAResourceScheduler.shared.waitingCount(.image) == 1 }
+        preheat.cancel()
+        await waitUntil { await LYSVGAResourceScheduler.shared.waitingCount(.preheat) == 0 }
+        await releaseImagePermits(held)
+
+        let cancelled = await preheat.result
+        XCTAssertThrowsError(try cancelled.get()) { XCTAssertTrue($0 is CancellationError) }
+        let firstImages = try await first.value
+        XCTAssertEqual(firstImages["pixel"]?.isPixelDecoded, false)
+        XCTAssertNil(LYSVGAResourceMetrics.snapshot()["eagerDecode"])
+        let retry = try await LYSVGAImagePreparer.prepareEagerly(video)
+        XCTAssertEqual(retry["pixel"]?.isPixelDecoded, true)
+        let metrics = LYSVGAResourceMetrics.snapshot()
+        XCTAssertEqual(metrics["deferredDecode"], 1)
+        XCTAssertEqual(metrics["eagerDecode"], 1)
+    }
+
+    /// 清缓存前登记的任务仍能交付本次结果，但不会在清理后重新写入缓存。
+    func testClearingCachePreventsOldRequestFromRefillingIt() async throws {
+        let video = try makeVideo(images: ["pixel.png": validPNG])
+        LYSVGAResourceMetrics.reset()
+        defer { LYSVGAResourceMetrics.setLogging(false) }
+
+        let held = try await holdImagePermits()
+        let pending = Task { try await LYSVGAImagePreparer.prepare(video) }
+        await waitUntil { await LYSVGAResourceScheduler.shared.waitingCount(.image) == 1 }
+        LYSVGAImagePreparer.clearCache()
+        await releaseImagePermits(held)
+
+        let first = try await pending.value
+        XCTAssertNotNil(first["pixel"])
+        _ = try await LYSVGAImagePreparer.prepare(video)
+        XCTAssertEqual(LYSVGAResourceMetrics.snapshot()["deferredDecode"], 2)
+    }
+
+    /// 禁用缓存时，单次准备仍只解码每份数据一次，预热不再尝试首帧失败的资源。
+    func testZeroCacheLimitsKeepAliasesAndSkipFailedKeysDuringPreheat() async throws {
+        let data = validPNG
+        let video = try makeVideo(images: [
+            "a.png": data,
+            "b.png": data,
+            "bad.png": Data("bad".utf8),
+        ])
+        let configuration = await LYSVGAResourceScheduler.shared.configuration
+        LYSVGAResourceMetrics.reset()
+        defer {
+            LYSVGAResourceMetrics.setLogging(configuration.isLoggingEnabled)
+            LYSVGAImagePreparer.configureCache(
+                countLimit: configuration.imageCacheCountLimit,
+                costLimit: configuration.imageCacheCostLimit
+            )
+        }
+
+        LYSVGAImagePreparer.configureCache(countLimit: 0, costLimit: 1_024)
+        let first = try await LYSVGAImagePreparer.prepareReportingFailures(video, faultTolerance: .lenient)
+        XCTAssertEqual(first.failedKeys, ["bad"])
+        XCTAssertEqual(first.images.count, 2)
+        XCTAssertTrue(first.images["a"]?.cgImage === first.images["b"]?.cgImage)
+        _ = try await LYSVGAImagePreparer.prepareReportingFailures(video, faultTolerance: .lenient)
+        XCTAssertEqual(LYSVGAResourceMetrics.snapshot()["deferredDecode"], 4)
+
+        LYSVGAImagePreparer.configureCache(countLimit: 8, costLimit: 0)
+        for _ in 0 ..< 2 {
+            let eager = try await LYSVGAImagePreparer.prepareEagerly(video, excluding: Set(first.failedKeys))
+            XCTAssertEqual(Set(eager.keys), ["a", "b"])
+        }
+        XCTAssertEqual(LYSVGAResourceMetrics.snapshot()["eagerDecode"], 2)
+    }
+
+    /// 动态图片须等待图片总额度，但不混入视频资源解码计数。
+    func testDynamicImageSharesImageBudgetWithoutRecordingMovieDecode() async throws {
+        let data = validPNG
+        LYSVGAResourceMetrics.reset()
+        defer { LYSVGAResourceMetrics.setLogging(false) }
+        let held = try await holdImagePermits()
+        let dynamic = Task { try await LYSVGADynamicImageDecoder.decode(data, key: "dynamic") }
+        await waitUntil { await LYSVGAResourceScheduler.shared.waitingCount(.image) == 1 }
+        await releaseImagePermits(held)
+        let image = try await dynamic.value
+        XCTAssertEqual(image.cgImage.width, 1)
+        XCTAssertNil(LYSVGAResourceMetrics.snapshot()["deferredDecode"])
+        XCTAssertNil(LYSVGAResourceMetrics.snapshot()["eagerDecode"])
+    }
+
+    // MARK: - 检查点与独立图片
+
     func testDoesNotReusePreparedImageForDifferentEncodedData() async throws {
         let firstImages = try await LYSVGAImagePreparer.prepare(
             makeVideo(images: ["pixel.png": validPNG])
@@ -205,6 +367,43 @@ final class LYSVGAImagePreparerTests: XCTestCase {
 
         XCTAssertGreaterThanOrEqual(maximumEntrants, 2)
         XCTAssertEqual(images.count, 4)
+    }
+
+    // MARK: - 测试辅助
+
+    /// 在提交请求前占满真实额度，确保解码不会在等待者合并前完成。
+    private func holdImagePermits() async throws -> Int {
+        let scheduler = LYSVGAResourceScheduler.shared
+        let count = await scheduler.configuration.maximumConcurrentImageDecodes
+        var held = 0
+        do {
+            for _ in 0 ..< count {
+                try await scheduler.acquire(.image)
+                held += 1
+            }
+            return held
+        } catch {
+            await releaseImagePermits(held)
+            throw error
+        }
+    }
+
+    /// 精确归还本测试持有的额度。
+    private func releaseImagePermits(_ count: Int) async {
+        for _ in 0 ..< count { await LYSVGAResourceScheduler.shared.release(.image) }
+    }
+
+    /// 以实际队列状态或合并计数作为同步条件，超时后继续归还额度。
+    private func waitUntil(
+        file: StaticString = #filePath,
+        line: UInt = #line,
+        _ condition: () async -> Bool
+    ) async {
+        for _ in 0 ..< 500 {
+            if await condition() { return }
+            try? await Task.sleep(for: .milliseconds(2))
+        }
+        XCTFail("Timed out waiting for image work.", file: file, line: line)
     }
 
     private var validPNG: Data {

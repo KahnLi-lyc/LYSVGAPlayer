@@ -2,7 +2,7 @@
 
 LYSVGAPlayer 是面向 iOS 16 及后续系统的原生 Swift SVGA 播放器。它使用 UIKit、Core Animation 与 AVFoundation 实现播放内核，并提供 iOS 16 可用的 SwiftUI 适配层。
 
-当前版本为 `0.2.0`，已经具备 V1/V2 解析、加载缓存、位图/矢量/matte 渲染、播放控制、内嵌音频、动态内容、SwiftUI 和帧导出能力。公开样例已经通过自动测试与 Demo 模拟器播放；上游性能对照和业务素材验收仍需在统一环境完成，因此本项目暂不宣称已经覆盖所有生产 SVGA 文件或绝对优于其他实现。
+当前版本为 `0.3.0`，已经具备 V1/V2 解析、加载缓存、位图/矢量/matte 渲染、播放控制、内嵌音频、动态内容、SwiftUI 和帧导出能力。公开样例已经通过自动测试与 Demo 模拟器播放；上游性能对照和业务素材验收仍需在统一环境完成，因此本项目暂不宣称已经覆盖所有生产 SVGA 文件或绝对优于其他实现。
 
 ## 环境要求
 
@@ -36,7 +36,7 @@ Package 使用 Swift tools 6.2、Swift 6 语言模式与 Swift 6 默认的完整
 dependencies: [
     .package(
         url: "https://github.com/KahnLi-lyc/LYSVGAPlayer.git",
-        from: "0.2.0"
+        from: "0.3.0"
     ),
 ]
 ```
@@ -52,7 +52,33 @@ dependencies: [
 )
 ```
 
-远端依赖通过已发布的 `0.2.0` tag 接入。从 0.1.x 升级时注意：0.2.0 起默认 `faultTolerance = .lenient`，损坏或缺失的资源会被跳过并以 warning 上报；需要保留整体失败的旧行为可设为 `.strict`，详见“容错与 Warning”。本地开发可通过 Xcode 的 Add Local Package 使用仓库根目录。
+远端依赖通过已发布的 `0.3.0` tag 接入。从 0.1.x 升级时注意：0.2.0 起默认 `faultTolerance = .lenient`，损坏或缺失的资源会被跳过并以 warning 上报；需要保留整体失败的旧行为可设为 `.strict`，详见“容错与 Warning”。本地开发可通过 Xcode 的 Add Local Package 使用仓库根目录。
+
+## 并发与内存管理
+
+从 0.3.0 起，已有调用会自动使用进程级共享预算。宿主可在加载前按需调整。
+
+```swift
+import LYSVGAPlayer
+
+func configureAnimations() async {
+    var config = LYSVGAResourceConfiguration.default
+    config.maximumConcurrentDecodes = 4
+    config.maximumConcurrentPreparations = 4
+    config.maximumConcurrentImageDecodes = 4
+    config.maximumConcurrentPreheats = 2
+    config.imageCacheCountLimit = 128
+    config.imageCacheCostLimit = 128 * 1_024 * 1_024
+    config.isLoggingEnabled = false
+    await LYSVGAResources.configure(config)
+}
+```
+
+- 解析、首阶段渲染准备各自限流。内嵌图片和动态网络换图共用图片额度，预热占其中一部分。并发最小为 1，预热不超过图片总额度。运行时调低上限不会中断执行中的工作。
+- 图片按编码内容跨播放器复用。图片缓存使用 `NSCache`，容量是软预算，成本计入编码字节及估算像素内存。任一缓存上限设为 0 可停用图片缓存，仍保留在途合并。降低上限会清空原图片缓存。
+- `await LYSVGAResources.clearPreparedImageCache()` 只清共享图片缓存。`await LYSVGAResources.clearMemoryCaches()` 还会清共享 Loader 的模型缓存。每个自定义 Loader 仍使用自己的 `LYSVGACacheConfiguration`（默认 32 项 / 64 MiB），通过 `await loader.clearMemoryCache()` 单独清理。
+- 系统内存警告会取消后台预热并清理两类共享内存缓存。活动播放器继续持有自己的图层和图片。磁盘文件不受影响。
+- `isLoggingEnabled` 可开启 `[LYSVGA][SUMMARY]` 汇总日志。跨格式优先级、可见性及播放数量由宿主管理。参见[冷加载基准](Benchmarks/README.md#并发冷加载)。
 
 ## UIKit 使用
 

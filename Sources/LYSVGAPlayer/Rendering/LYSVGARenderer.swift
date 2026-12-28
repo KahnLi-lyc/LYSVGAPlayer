@@ -14,6 +14,8 @@ final class LYSVGARenderer {
     private var missingMatteSpriteIndices: Set<Int> = []
     private var additionalMatteLayers: [LYSVGASpriteLayer] = []
     private var isDisplayingFrame = false
+    /// 仅弱引用仍在预热的渲染器，内存警告时统一停止后台解码。
+    private static let preheating = NSHashTable<LYSVGARenderer>.weakObjects()
     private var imagePreheatTask: Task<Void, Never>?
     private var imagePreheatRevision: UInt = 0
 
@@ -34,6 +36,17 @@ final class LYSVGARenderer {
         faultTolerance: LYSVGAFaultTolerance = .strict
     ) async throws -> [LYSVGAWarning] {
         cancelImagePreheat()
+        return try await LYSVGAResourceScheduler.shared.withPermit(.preparation) {
+            try await self.prepareLayers(video: video, faultTolerance: faultTolerance)
+        }
+    }
+
+    /// 首阶段包含图层构建。后续像素预热仅使用图片预算。
+    private func prepareLayers(
+        video: LYSVGAVideo,
+        faultTolerance: LYSVGAFaultTolerance
+    ) async throws -> [LYSVGAWarning] {
+        try Task.checkCancellation()
         // Vector/clip geometry compiles off the main thread in parallel with image preparation,
         // and is shared by every renderer that displays the same decoded video.
         async let plan = LYSVGARenderPlan.shared(for: video)
@@ -44,11 +57,25 @@ final class LYSVGARenderer {
         let renderPlan = await plan
         try Task.checkCancellation()
         buildLayerTree(video: video, images: preparation.images, plan: renderPlan)
-        startImagePreheat(for: video)
+        // 首帧已持有完整像素时，即使缓存随后淘汰该图，也无需再次预热。
+        let preparedKeys = preparation.images.compactMap { $0.value.isPixelDecoded ? $0.key : nil }
+        if preparedKeys.count < preparation.images.count {
+            startImagePreheat(for: video, excluding: Set(preparation.failedKeys).union(preparedKeys))
+        }
         return preparation.failedKeys.map { .imageDecodingFailed(key: $0) }
     }
 
+    // MARK: - 后台预热管理
+
+    /// 保留已安装的图层和正在播放的动画。
+    static func cancelAllImagePreheats() {
+        for renderer in preheating.allObjects {
+            renderer.cancelImagePreheat()
+        }
+    }
+
     func cancelImagePreheat() {
+        Self.preheating.remove(self)
         imagePreheatRevision &+= 1
         imagePreheatTask?.cancel()
         imagePreheatTask = nil
@@ -238,21 +265,22 @@ final class LYSVGARenderer {
         }
     }
 
-    private func startImagePreheat(for video: LYSVGAVideo) {
+    /// 仅处理首阶段校验通过的资源。
+    private func startImagePreheat(for video: LYSVGAVideo, excluding skippedKeys: Set<String>) {
+        Self.preheating.add(self)
         imagePreheatRevision &+= 1
         let revision = imagePreheatRevision
         imagePreheatTask = Task(priority: .utility) { [weak self] in
-            do {
-                // Images that already failed in the first stage stay absent; keep the rest.
-                let images = try await LYSVGAImagePreparer.prepareEagerly(video, faultTolerance: .lenient)
-                try Task.checkCancellation()
-                guard let self, imagePreheatRevision == revision else { return }
-                installPreheatedImages(images)
-                imagePreheatTask = nil
-            } catch {
-                guard let self, imagePreheatRevision == revision else { return }
-                imagePreheatTask = nil
-            }
+            let images = try? await LYSVGAImagePreparer.prepareEagerly(
+                video,
+                faultTolerance: .lenient,
+                excluding: skippedKeys
+            )
+            guard let self, imagePreheatRevision == revision else { return }
+            Self.preheating.remove(self)
+            imagePreheatTask = nil
+            guard let images, !Task.isCancelled else { return }
+            installPreheatedImages(images)
         }
     }
 

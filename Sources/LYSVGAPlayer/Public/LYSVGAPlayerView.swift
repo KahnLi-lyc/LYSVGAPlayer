@@ -260,6 +260,8 @@ public class LYSVGAPlayerView: UIView {
 
     private let clockFactory: ClockFactory
     private let candidateFactory: CandidateFactory
+    /// 取消当前资源解析或图层准备。清空、替换和外层 Task 取消都会退出排队。
+    private var cancelLoadingStage: (() -> Void)?
     private let preparationHook: PreparationHook?
     private let notificationCenter: NotificationCenter
     private let dynamicImageCoordinator: LYSVGADynamicImageCoordinator
@@ -385,7 +387,10 @@ public class LYSVGAPlayerView: UIView {
         let request = beginLoadingRequest()
         let video: LYSVGAVideo
         do {
-            video = try await loader.load(source, cachePolicy: cachePolicy)
+            try ensureCurrent(generation: request.generation, revision: request.revision)
+            video = try await runLoadingStage(revision: request.revision) {
+                try await loader.load(source, cachePolicy: cachePolicy)
+            }
             try ensureCurrent(generation: request.generation, revision: request.revision)
         } catch {
             throw finishLoadingFailure(
@@ -593,7 +598,31 @@ private extension LYSVGAPlayerView {
         installNotificationsIfNeeded()
     }
 
+    // MARK: - 加载任务与复用
+
+    /// 同一时刻只保留当前阶段的取消入口，旧阶段退出时不影响新请求。
+    func runLoadingStage<Value: Sendable>(
+        revision: UInt,
+        operation: @escaping @MainActor () async throws -> Value
+    ) async throws -> Value {
+        let task = Task { @MainActor in
+            try Task.checkCancellation()
+            return try await operation()
+        }
+        cancelLoadingStage = { task.cancel() }
+        defer {
+            if isCurrent(revision: revision) { cancelLoadingStage = nil }
+        }
+        return try await withTaskCancellationHandler {
+            try await task.value
+        } onCancel: {
+            task.cancel()
+        }
+    }
+
     func beginMutation() -> UInt {
+        cancelLoadingStage?()
+        cancelLoadingStage = nil
         mutationRevision &+= 1
         return mutationRevision
     }
@@ -626,10 +655,9 @@ private extension LYSVGAPlayerView {
                 try await preparationHook(video)
             }
             try ensureCurrent(generation: requestGeneration, revision: requestRevision)
-            let renderWarnings = try await candidate.renderer.prepare(
-                video: video,
-                faultTolerance: faultTolerance
-            )
+            let renderWarnings = try await runLoadingStage(revision: requestRevision) {
+                try await candidate.renderer.prepare(video: video, faultTolerance: faultTolerance)
+            }
             try ensureCurrent(generation: requestGeneration, revision: requestRevision)
 
             let preparedPlaybackRate = playbackRate

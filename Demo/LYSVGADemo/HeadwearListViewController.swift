@@ -27,6 +27,8 @@ final class HeadwearListViewController: UIViewController {
     private var resetButton: UIBarButtonItem!
     private var isAppInBackground = false
 
+    /// 仅基准启动模式自动执行一次，正常使用仍由工具栏启动。
+    private var shouldRunOnLaunch = ProcessInfo.processInfo.environment["LYSVGA_LIST_BENCHMARK"] == "1"
     private let warmupSeconds: TimeInterval = 3
     private let measurementSeconds: TimeInterval = 30
 
@@ -199,6 +201,15 @@ final class HeadwearListViewController: UIViewController {
         loadTask?.cancel()
         loadTask = Task { @MainActor [weak self] in
             guard let self else { return }
+            if shouldRunOnLaunch,
+               let text = ProcessInfo.processInfo.environment["LYSVGA_LIST_LIMIT"],
+               let limit = Int(text), limit > 0 {
+                var config = LYSVGAResourceConfiguration.default
+                config.maximumConcurrentDecodes = limit
+                config.maximumConcurrentPreparations = limit
+                config.maximumConcurrentImageDecodes = limit
+                await LYSVGAResources.configure(config)
+            }
             let result = await HeadwearListAssetRepository.load(using: loader)
             guard Task.isCancelled == false else { return }
             assets = result.assets
@@ -212,6 +223,12 @@ final class HeadwearListViewController: UIViewController {
             }
             tableView.reloadData()
             updateVisiblePlayerCount()
+            if shouldRunOnLaunch, !assets.isEmpty {
+                shouldRunOnLaunch = false
+                view.layoutIfNeeded()
+                tableView.layoutIfNeeded()
+                startAutoScroll()
+            }
         }
     }
 

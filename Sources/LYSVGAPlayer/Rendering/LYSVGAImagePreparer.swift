@@ -2,31 +2,37 @@ import CoreGraphics
 import Foundation
 import ImageIO
 
+/// 创建后只读的 CGImage 可在解码线程和主线程间共享。
 struct LYSVGAPreparedImage: @unchecked Sendable {
-    // CGImage is an immutable Core Graphics object after creation.
+    /// 供图层直接使用的图片。
     let cgImage: CGImage
+    /// 已通过 ImageIO 完成立即像素解码。
     let isPixelDecoded: Bool
 
+    /// 动态图片和首帧准备默认不声明已解码像素。
     init(cgImage: CGImage, isPixelDecoded: Bool = false) {
         self.cgImage = cgImage
         self.isPixelDecoded = isPixelDecoded
     }
 }
 
+/// 同一次视频准备的可用图片和失败记录。
 struct LYSVGAImagePreparation: Sendable {
+    /// 以规范化资源名索引的图片。
     let images: [String: LYSVGAPreparedImage]
-    /// Canonical keys whose data could not be decoded (only populated in lenient mode).
+    /// 宽容模式下跳过的规范化资源名，按字典序排列。
     let failedKeys: [String]
 }
 
 enum LYSVGAImagePreparer {
-    private enum PixelCachePolicy: Sendable {
-        case deferred
-        case eager
-    }
+    // MARK: - 图片准备
 
-    private static let cache = LYSVGAPreparedImageCache()
+    /// 同一视频内共享图片数据的资源名只需提交一次解码。
+    private typealias Source = (data: Data, keys: [String])
+    /// 跨视频共享的在途请求与已完成图片。
+    private static let requests = LYSVGAImageRequests()
 
+    /// 首帧只创建图片，延后像素缓存。
     static var decodeOptions: CFDictionary {
         [
             kCGImageSourceShouldCache: false,
@@ -34,6 +40,7 @@ enum LYSVGAImagePreparer {
         ] as CFDictionary
     }
 
+    /// 预热阶段立即解码像素并保留缓存。
     static var eagerDecodeOptions: CFDictionary {
         [
             kCGImageSourceShouldCache: true,
@@ -41,192 +48,153 @@ enum LYSVGAImagePreparer {
         ] as CFDictionary
     }
 
+    /// 严格准备首帧。测试检查点必须按资源名独立执行，绕过缓存和请求合并。
     @concurrent
     static func prepare(
         _ video: LYSVGAVideo,
         checkpoint: (@Sendable () async -> Void)? = nil
     ) async throws -> [String: LYSVGAPreparedImage] {
-        try Task.checkCancellation()
-        return try await prepareImmediately(
-            canonicalSources(in: video),
+        try await prepareImmediately(
+            video,
             checkpoint: checkpoint,
-            faultTolerance: .strict
+            faultTolerance: .strict,
+            phase: .deferred
         ).images
     }
 
-    /// Prepares every image; in lenient mode undecodable images are skipped and reported.
+    /// 准备首帧并在宽容模式下返回无法解码的资源名。
     @concurrent
     static func prepareReportingFailures(
         _ video: LYSVGAVideo,
         faultTolerance: LYSVGAFaultTolerance
     ) async throws -> LYSVGAImagePreparation {
-        try Task.checkCancellation()
-        return try await prepareImmediately(
-            canonicalSources(in: video),
-            checkpoint: nil,
-            faultTolerance: faultTolerance
-        )
+        try await prepareImmediately(video, faultTolerance: faultTolerance, phase: .deferred)
     }
 
+    /// 复用已解码像素的缓存，跳过首帧准备时已确认损坏的资源。
     @concurrent
     static func prepareEagerly(
         _ video: LYSVGAVideo,
-        faultTolerance: LYSVGAFaultTolerance = .strict
+        faultTolerance: LYSVGAFaultTolerance = .strict,
+        excluding failedKeys: Set<String> = []
     ) async throws -> [String: LYSVGAPreparedImage] {
-        try Task.checkCancellation()
-        return try await prepareImmediately(
-            canonicalSources(in: video),
-            checkpoint: nil,
+        try await prepareImmediately(
+            video,
             faultTolerance: faultTolerance,
-            pixelCachePolicy: .eager,
-            readsCache: false
+            phase: .eager,
+            excluding: failedKeys
         ).images
     }
 
-    private static func canonicalSources(in video: LYSVGAVideo) -> [String: Data] {
-        var sources: [String: Data] = [:]
-        sources.reserveCapacity(video.images.count)
+    /// 保留原有的资源名规范化规则，在单次准备内归并相同图片的别名。
+    private static func sources(
+        in video: LYSVGAVideo,
+        excluding failedKeys: Set<String>,
+        groupAliases: Bool
+    ) -> [Source] {
+        var canonical: [String: Data] = [:]
+        canonical.reserveCapacity(video.images.count)
         for (sourceKey, data) in video.images {
-            sources[LYSVGAResourceKey.canonicalize(sourceKey)] = data
+            let key = LYSVGAResourceKey.canonicalize(sourceKey)
+            if !failedKeys.contains(key) { canonical[key] = data }
         }
-        return sources
+        guard groupAliases else { return canonical.map { ($0.value, [$0.key]) } }
+        var aliases: [Data: [String]] = [:]
+        for (key, data) in canonical { aliases[data, default: []].append(key) }
+        return aliases.map { ($0.key, $0.value) }
     }
 
-    @concurrent
+    /// 根据当前阶段的并发上限填充任务组，每收回一项再补充一项。
     private static func prepareImmediately(
-        _ sources: [String: Data],
-        checkpoint: (@Sendable () async -> Void)?,
+        _ video: LYSVGAVideo,
+        checkpoint: (@Sendable () async -> Void)? = nil,
         faultTolerance: LYSVGAFaultTolerance,
-        pixelCachePolicy: PixelCachePolicy = .deferred,
-        readsCache: Bool = true
+        phase: LYSVGAImagePhase,
+        excluding failedKeys: Set<String> = []
     ) async throws -> LYSVGAImagePreparation {
+        try Task.checkCancellation()
+        let inputs = sources(in: video, excluding: failedKeys, groupAliases: checkpoint == nil)
+        let configuration = await LYSVGAResourceScheduler.shared.configuration
+        let limit = phase == .eager
+            ? configuration.maximumConcurrentPreheats
+            : configuration.maximumConcurrentImageDecodes
         return try await withThrowingTaskGroup(
-            of: (String, LYSVGAPreparedImage?).self,
-            returning: LYSVGAImagePreparation.self
+            of: ([String], LYSVGAPreparedImage?).self
         ) { group in
-            for (key, data) in sources {
+            var pending = inputs.makeIterator()
+            func enqueue(_ source: Source) {
                 group.addTask {
                     try Task.checkCancellation()
-                    if readsCache, checkpoint == nil,
-                       let cachedImage = cache.image(for: data),
-                       pixelCachePolicy == .deferred || cachedImage.isPixelDecoded {
+                    let image: LYSVGAPreparedImage?
+                    if let checkpoint {
+                        await checkpoint()
                         try Task.checkCancellation()
-                        return (key, cachedImage)
-                    }
-                    await checkpoint?()
-                    try Task.checkCancellation()
-                    let image: LYSVGAPreparedImage
-                    do {
-                        image = try decode(
-                            data,
-                            key: key,
-                            options: pixelCachePolicy == .eager ? eagerDecodeOptions : decodeOptions,
-                            isPixelDecoded: pixelCachePolicy == .eager
-                        )
-                    } catch LYSVGAError.imagePreparationFailure(_) where faultTolerance == .lenient {
-                        return (key, nil)
+                        image = try await decode(source.data, phase: phase)
+                    } else {
+                        image = try await requests.image(for: source.data, phase: phase) {
+                            try await decode(source.data, phase: phase)
+                        }
                     }
                     try Task.checkCancellation()
-                    let resultImage = checkpoint == nil
-                        ? cache.insertPreferred(image, for: data)
-                        : image
-                    try Task.checkCancellation()
-                    return (key, resultImage)
+                    if image == nil, faultTolerance == .strict, let key = source.keys.min() {
+                        throw LYSVGAError.imagePreparationFailure(key)
+                    }
+                    return (source.keys, image)
                 }
             }
 
+            for _ in 0 ..< min(limit, inputs.count) {
+                if let source = pending.next() { enqueue(source) }
+            }
             var result: [String: LYSVGAPreparedImage] = [:]
-            var failedKeys: [String] = []
-            result.reserveCapacity(sources.count)
-            for try await (key, image) in group {
+            var failures: [String] = []
+            result.reserveCapacity(video.images.count)
+            while let (keys, image) = try await group.next() {
+                try Task.checkCancellation()
                 if let image {
-                    result[key] = image
+                    for key in keys { result[key] = image }
                 } else {
-                    failedKeys.append(key)
+                    failures.append(contentsOf: keys)
                 }
+                if let source = pending.next() { enqueue(source) }
             }
             try Task.checkCancellation()
-            return LYSVGAImagePreparation(images: result, failedKeys: failedKeys.sorted())
+            return LYSVGAImagePreparation(images: result, failedKeys: failures.sorted())
         }
     }
 
-    private static func decode(
-        _ data: Data,
-        key: String,
-        options: CFDictionary,
-        isPixelDecoded: Bool
-    ) throws -> LYSVGAPreparedImage {
-        guard let source = CGImageSourceCreateWithData(
-            data as CFData,
-            [kCGImageSourceShouldCache: true] as CFDictionary
-        ), let image = CGImageSourceCreateImageAtIndex(source, 0, options) else {
-            throw LYSVGAError.imagePreparationFailure(key)
+    // MARK: - 解码与缓存
+
+    /// 仅底层工作占用额度；共享请求的等待者不重复申请。
+    private static func decode(_ data: Data, phase: LYSVGAImagePhase) async throws -> LYSVGAPreparedImage? {
+        let eager = phase == .eager
+        return try await LYSVGAResourceScheduler.shared.withPermit(eager ? .preheat : .image) {
+            try Task.checkCancellation()
+            LYSVGAResourceMetrics.record(eager ? .eagerDecode : .deferredDecode)
+            guard let source = CGImageSourceCreateWithData(
+                data as CFData,
+                [kCGImageSourceShouldCache: true] as CFDictionary
+            ), let image = CGImageSourceCreateImageAtIndex(
+                source,
+                0,
+                eager ? eagerDecodeOptions : decodeOptions
+            ) else { return nil }
+            return LYSVGAPreparedImage(cgImage: image, isPixelDecoded: eager)
         }
-        return LYSVGAPreparedImage(cgImage: image, isPixelDecoded: isPixelDecoded)
     }
 
+    /// 设置进程级图片缓存的张数和字节上限，任一为零时禁用。
+    static func configureCache(countLimit: Int, costLimit: Int) {
+        requests.configureCache(countLimit: countLimit, costLimit: costLimit)
+    }
+
+    /// 清除已完成图片，不影响已安装在图层上的内容。
+    static func clearCache() {
+        requests.clearCache()
+    }
+
+    /// 保留测试与基准入口，沿用当前缓存配置。
     static func resetCacheForTesting() {
-        cache.removeAllImages()
-    }
-}
-
-private final class LYSVGAPreparedImageBox {
-    let image: LYSVGAPreparedImage
-
-    init(_ image: LYSVGAPreparedImage) {
-        self.image = image
-    }
-}
-
-private final class LYSVGAPreparedImageCache: @unchecked Sendable {
-    private static let countLimit = 128
-    private static let totalCostLimit = 128 * 1_024 * 1_024
-
-    private let storage: NSCache<NSData, LYSVGAPreparedImageBox>
-    private let insertionLock = NSLock()
-
-    init() {
-        let storage = NSCache<NSData, LYSVGAPreparedImageBox>()
-        storage.countLimit = Self.countLimit
-        storage.totalCostLimit = Self.totalCostLimit
-        self.storage = storage
-    }
-
-    func image(for data: Data) -> LYSVGAPreparedImage? {
-        storage.object(forKey: data as NSData)?.image
-    }
-
-    func insertPreferred(
-        _ image: LYSVGAPreparedImage,
-        for data: Data
-    ) -> LYSVGAPreparedImage {
-        insertionLock.withLock {
-            let key = data as NSData
-            if let cachedImage = storage.object(forKey: key)?.image,
-               cachedImage.isPixelDecoded || image.isPixelDecoded == false {
-                return cachedImage
-            }
-            storage.setObject(
-                LYSVGAPreparedImageBox(image),
-                forKey: key,
-                cost: Self.cost(of: image.cgImage, encodedDataCount: data.count)
-            )
-            return image
-        }
-    }
-
-    func removeAllImages() {
-        insertionLock.withLock {
-            storage.removeAllObjects()
-        }
-    }
-
-    private static func cost(of image: CGImage, encodedDataCount: Int) -> Int {
-        let (decodedCost, multiplicationOverflow) = image.bytesPerRow.multipliedReportingOverflow(
-            by: image.height
-        )
-        guard multiplicationOverflow == false else { return Int.max }
-        let (totalCost, additionOverflow) = decodedCost.addingReportingOverflow(encodedDataCount)
-        return additionOverflow ? Int.max : totalCost
+        clearCache()
     }
 }

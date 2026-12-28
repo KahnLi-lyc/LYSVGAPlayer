@@ -18,6 +18,8 @@ actor LYSVGACache {
     private let configuration: LYSVGACacheConfiguration
     private let fileManager: FileManager
     private var memory: [String: MemoryEntry] = [:]
+    /// 清空前已启动的解析可继续交付，但不能把旧数据重新写回。
+    private(set) var memoryGeneration: UInt = 0
     private var memoryCost = 0
     private var accessCounter: UInt64 = 0
 
@@ -34,7 +36,8 @@ actor LYSVGACache {
         return entry.video
     }
 
-    func store(video: LYSVGAVideo, forKey key: String) {
+    func store(video: LYSVGAVideo, forKey key: String, generation: UInt? = nil) {
+        if let generation, generation != memoryGeneration { return }
         guard configuration.memoryCountLimit > 0, configuration.memoryCostLimit > 0 else { return }
         let cost = estimateCost(video)
         if let previous = memory.removeValue(forKey: key) {
@@ -98,6 +101,7 @@ actor LYSVGACache {
     }
 
     func clearMemory() {
+        memoryGeneration &+= 1
         memory.removeAll(keepingCapacity: false)
         memoryCost = 0
     }
